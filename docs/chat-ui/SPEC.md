@@ -455,8 +455,9 @@ conversation that has closed with the same code. The client reads the session ba
 forgets the token and announces `unauthenticated`, a closed conversation is announced as above and keeps
 the visitor, and anything else is tried again after the usual pause.
 
-However it is heard (a status of `CLOSED`, `chat.closed`, a refusal, the session read back), `closed` is
-announced once per conversation. The server hangs up straight after `chat.closed`, so the client drops
+However it is heard (a status of `CLOSED`, `chat.closed`, a refusal, the session read back, the answer to
+`end()`), `closed` is announced once per conversation. The answer to `end()` and the frame arrive together
+and in either order. The server hangs up straight after `chat.closed`, so the client drops
 the socket itself at that moment, and a message still waiting on it goes to the new conversation. The
 visitor's own `end()` is the exception: what was in flight then, over either transport, fails as `offline`
 and begins nothing, and the answer to `end()` never closes a conversation that began in the meantime.
@@ -471,3 +472,4 @@ are not moved. A second refusal is not retried again. A missed close is announce
 whose successor began elsewhere. A late hand-over answer does not undo a newer frame. A late `401` does
 not forget a newer token, and one that comes after the token was forgotten says there is no session. A close
 or a take-over heard while the session is being read is not undone by it. `end()` with a message in flight over HTTP begins nothing.
+`end()` announces `closed` once, whichever of its answer and the frame is first.

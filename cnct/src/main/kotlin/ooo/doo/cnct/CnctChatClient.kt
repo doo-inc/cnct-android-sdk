@@ -748,9 +748,10 @@ public class CnctChatClient(
             if (left == before) left = null
             throw error
         }
-        // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+        // `chat.closed` can get here before the answer does, and the next conversation may have begun on it.
         if (before != chapter || state.value.status == CnctChatStatus.ENDED) return@withContext
-        closedUnderneath()
+        // Or after it, when nobody is listening to that socket any more, so it is said here.
+        heardItClosed()
     }
 
     // ── Files ────────────────────────────────────────────────────────────────────────────────────
@@ -1296,7 +1297,7 @@ public class CnctChatClient(
         }
     }
 
-    /** It closed, and a frame said so, or something said to it was refused. */
+    /** It closed: a frame said so, something said to it was refused, or the visitor's own [end] was answered. */
     private fun heardItClosed() {
         closedUnderneath()
         emit(CnctChatEvent.Closed)
