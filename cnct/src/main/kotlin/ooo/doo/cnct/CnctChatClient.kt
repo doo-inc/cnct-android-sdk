@@ -5,9 +5,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -66,6 +68,9 @@ import kotlin.time.TimeSource
  * **It degrades rather than breaks.** The server announces what it accepts on the handshake. Sends go
  * over the socket where that is offered and fall back to HTTP where it is not — which covers both an
  * older server and the ordinary case of the socket being between connections.
+ *
+ * **Nothing typed after a close is lost.** The server refuses to write into a conversation that has
+ * ended. A message sent then starts a new one for the same visitor and goes there.
  *
  * ```kotlin
  * val chat = CnctChatClient(
@@ -170,11 +175,41 @@ public class CnctChatClient(
     private var socketSendSupported = false
     private var closedByUs = false
 
+    /** The conversation the visitor ended themselves, by its [chapter]. */
+    private var left: Int? = null
+
     /** clientKey → what was asked to be sent, so a retry sends exactly that again. */
     private val outgoing = HashMap<String, Outgoing>()
 
     /** Files this client uploaded, by id, so a bubble can show them before the server echoes them. */
     private val uploaded = HashMap<String, CnctChatAttachment>()
+
+    /** Attachment id → the conversation it was uploaded to. It can go with a message there and nowhere else. */
+    private val uploadedTo = HashMap<String, String>()
+
+    /** Counts conversations, so what comes back late can be told from what is about this one. */
+    private var chapter = 0
+
+    /** The newest conversation announced as having begun because something was sent to it. */
+    private var announced = 0
+
+    /**
+     * The conversation last known to be open, until its end has been announced. A session read back is
+     * compared with it, so a close nobody here heard is still said, whatever happened to state since.
+     */
+    private var open: String? = null
+
+    /**
+     * Counts the server's own announcements about the conversation, so an answer that took longer to
+     * arrive can tell it has been overtaken.
+     */
+    private var heard = 0
+
+    /** The newest value announced for each field of the conversation, and the count of [heard] it came with. */
+    private val news = HashMap<String, Pair<Int, JsonElement>>()
+
+    /** A conversation being started because something was sent, shared by everything that needs it. */
+    private var starting: Deferred<Unit>? = null
 
     /** Conversation id → the newest team reply already reported as read. Each is reported once. */
     private val reported = HashMap<String, String>()
@@ -226,7 +261,9 @@ public class CnctChatClient(
         displayName: String? = null,
         phone: String? = null,
         timezone: String? = deviceTimeZone(),
-    ): Unit = withContext(confined) {
+    ): Unit = withContext(confined) { startHere(displayName, phone, timezone) }
+
+    private suspend fun startHere(displayName: String?, phone: String?, timezone: String?) {
         loadToken()
         val body = buildJsonObject {
             displayName?.trim()?.takeIf { it.isNotEmpty() }?.let { put("displayName", it) }
@@ -238,7 +275,16 @@ public class CnctChatClient(
             body = body,
             headers = tokenHeader(),
         )
-        adoptSession(asObject(json))
+        val data = asObject(json)
+        // After a closed conversation this is a new one, for the same visitor.
+        val fresh = hasEnded
+        val id = (data["conversation"] as? JsonObject)?.string("id")
+        val replaced = differ(open, id)
+        if (fresh || id != state.value.conversation?.id) chapter += 1
+        // The old socket was subscribed to the old conversation.
+        if (fresh || replaced) teardownSocket(conversationOver())
+        adoptSession(data, fresh)
+        if (replaced) announceTheNext(closed = true)
         connectNow()
     }
 
@@ -440,6 +486,15 @@ public class CnctChatClient(
      * key, so the three can never disagree about which message this is. It carries the files this
      * client uploaded, so a photo is on screen the moment it is sent.
      *
+     * [from] is [CnctChatAuthor.ASSISTANT] on a line of the app's own assistant, copied in so that the
+     * team can read the whole exchange. It counts only on an inbox set up for one.
+     *
+     * **After the conversation has closed, a new one is started and the message goes there**, under the
+     * same `clientKey`. Where the refusal is how this client learns of the close,
+     * [CnctChatEvent.Closed] is announced first. A message with files is the exception: they belong to
+     * the conversation they were uploaded to, so it fails with [CnctErrorCode.CONVERSATION_CLOSED] and
+     * they have to be uploaded again.
+     *
      * On failure the bubble stays, marked [CnctChatMessage.failed], and the exception is thrown. Do
      * not clear it: the words somebody typed vanishing is worse than a retry button. Cancelling the
      * call leaves it marked the same way — whether it arrived is then the server's to say, and a
@@ -450,6 +505,7 @@ public class CnctChatClient(
         attachmentIds: List<String> = emptyList(),
         replyId: String? = null,
         clientKey: String? = null,
+        from: CnctChatAuthor = CnctChatAuthor.VISITOR,
     ): CnctChatMessage = withContext(confined) {
         loadToken()
         if (token == null) throw CnctException("Start a conversation first.", code = CnctErrorCode.NO_SESSION)
@@ -461,7 +517,9 @@ public class CnctChatClient(
             throw CnctException("Up to ${CnctAttachmentRules.MAX_FILES} files at a time.", code = CnctErrorCode.TOO_MANY)
         }
         val key = clientKey ?: uid()
-        val sending = Outgoing(text, files, replyId?.takeIf { it.isNotEmpty() })
+        // Said only when it is not the customer: that is what a message without it already means.
+        val author = from.takeIf { it == CnctChatAuthor.ASSISTANT }
+        val sending = Outgoing(text, files, replyId?.takeIf { it.isNotEmpty() }, author)
         outgoing[key] = sending
 
         patch { current ->
@@ -472,32 +530,25 @@ public class CnctChatClient(
                 current.copy(messages = messages)
             } else {
                 val shown = files.map { uploaded[it] ?: CnctChatAttachment(id = it) }
-                current.copy(messages = current.messages + CnctChatMessage.optimistic(key, text, shown))
+                current.copy(messages = current.messages + CnctChatMessage.optimistic(key, text, shown, author))
             }
         }
 
         try {
-            if (socketSendSupported && connection != null) return@withContext sendOverSocket(key, sending)
-            // The fallback, and a real path rather than a formality: it runs against a server that
-            // predates socket sends, and whenever the socket happens to be between connections. Same
-            // endpoint, same idempotency key.
-            val json = transport.post(
-                "/api/chat/public/messages",
-                body = sending.toJson(key),
-                headers = tokenHeader(),
-            )
-            val message = decodeModel(CnctChatMessage.serializer(), asObject(json))
-            absorb(message)
-            message
+            if (files.isEmpty()) return@withContext inAnOpenConversation { post(key, sending) }
+            // Files stay with the conversation they were uploaded to, so what carries them cannot move.
+            // Said here where it is known: the server would keep the words and drop the files in silence.
+            val here = state.value.conversation?.id.orEmpty()
+            if (hasEnded || (here.isNotEmpty() && files.any { (uploadedTo[it] ?: here) != here })) {
+                throw CnctException(
+                    "These files were uploaded to a conversation that has ended.",
+                    code = CnctErrorCode.CONVERSATION_CLOSED,
+                )
+            }
+            noticingTheEnd { post(key, sending) }
         } catch (error: CnctException) {
             markFailed(key)
-            if (error.status == 409) {
-                fail(CnctException(error.message, code = CnctErrorCode.CONVERSATION_CLOSED, status = error.status))
-                // It ended while they were typing. Say so now, rather than on the next thing they try.
-                closedUnderneath()
-            } else {
-                fail(error)
-            }
+            fail(error)
             throw error
         } catch (cancelled: CancellationException) {
             awaiting.remove(key)
@@ -507,6 +558,144 @@ public class CnctChatClient(
         }
     }
 
+    private suspend fun post(key: String, sending: Outgoing): CnctChatMessage {
+        if (socketSendSupported && connection != null) return sendOverSocket(key, sending)
+        // The fallback, and a real path rather than a formality: it runs against a server that predates
+        // socket sends, and whenever the socket happens to be between connections. Same endpoint, same
+        // idempotency key.
+        val json = naming(409 to CnctErrorCode.CONVERSATION_CLOSED) {
+            transport.post("/api/chat/public/messages", body = sending.toJson(key), headers = tokenHeader())
+        }
+        return decodeModel(CnctChatMessage.serializer(), asObject(json)).also(::absorb)
+    }
+
+    /**
+     * Do something to the conversation, in a new one if this one is over — whether that is known
+     * already or the server's refusal is how it comes out. Once: refused again, it fails.
+     */
+    private suspend fun <T> inAnOpenConversation(act: suspend () -> T): T {
+        if (!hasEnded) {
+            try {
+                return noticingTheEnd(act)
+            } catch (error: CnctException) {
+                if (!error.isOver) throw error
+            }
+        }
+        nextConversation()
+        return noticingTheEnd(act)
+    }
+
+    /**
+     * Do something to the conversation. Where it is refused because the conversation is over, and that
+     * is the first anybody here has heard of it, [CnctChatEvent.Closed] is announced before the refusal
+     * is passed on.
+     *
+     * Where it was the visitor who ended it, what was on its way fails as undelivered instead: that is
+     * not a reason to begin another.
+     */
+    private suspend fun <T> noticingTheEnd(act: suspend () -> T): T {
+        val before = chapter
+        try {
+            return act()
+        } catch (error: CnctException) {
+            if (error.isOver && before == chapter && state.value.conversation != null && !hasEnded) {
+                heardItClosed()
+            }
+            if (error.isOver && before == left) {
+                throw CnctException("The conversation was ended before that was sent.", code = CnctErrorCode.OFFLINE)
+            }
+            throw error
+        }
+    }
+
+    /** A conversation to write in, started now if there is none. Everything that needs one shares a start. */
+    private suspend fun openConversation() {
+        if (token != null && state.value.conversation != null && !hasEnded) return
+        val start = starting ?: inside.async {
+            try {
+                startHere(displayName = null, phone = null, timezone = deviceTimeZone())
+            } finally {
+                starting = null
+            }
+        }.also { starting = it }
+        start.await()
+    }
+
+    /**
+     * The conversation after the one that has ended. Several messages refused together share one: the
+     * first to get here starts it, and the rest wait for that or find it begun.
+     */
+    private suspend fun nextConversation() {
+        openConversation()
+        val conversation = state.value.conversation
+        if (announced != chapter && conversation != null) {
+            announced = chapter
+            emit(CnctChatEvent.ConversationUpdated(conversation))
+        }
+    }
+
+    /** True once this client knows the conversation is over. */
+    private val hasEnded: Boolean
+        get() = state.value.status == CnctChatStatus.ENDED ||
+            state.value.conversation?.status == CnctConversationStatus.CLOSED
+
+    private fun conversationOver() =
+        CnctException("This conversation has ended.", code = CnctErrorCode.CONVERSATION_CLOSED)
+
+    /** A refusal named for what its status means at this endpoint, unless the server named it itself. */
+    private suspend fun <T> naming(vararg codes: Pair<Int, String>, call: suspend () -> T): T = try {
+        call()
+    } catch (error: CnctException) {
+        val code = codes.firstOrNull { it.first == error.status }?.second
+        if (code == null || (error.details as? JsonObject)?.string("code") != null) throw error
+        throw CnctException(error.message, code, error.status, error.details, error)
+    }
+
+    /**
+     * **Ask for a person from the team**, where the app's own assistant answers. The chat goes to the
+     * front of the line, and [CnctChatConversation.handover] says whether anybody is online and where
+     * the customer is in it, kept up to date until somebody takes the chat.
+     *
+     * [reason] is a line for whoever takes it. [phone] is shown to them as given and unchecked, and not
+     * matched to anybody's history. Both are optional.
+     *
+     * CNCT says nothing to the customer: what they read while they wait is yours. Safe to repeat.
+     * Starts a conversation where there is none, or where the last one has closed.
+     * [CnctErrorCode.HANDOVER_UNAVAILABLE] where this inbox does not take one, or the server is older
+     * than the call.
+     */
+    public suspend fun handOver(reason: String? = null, phone: String? = null): CnctChatConversation =
+        withContext(confined) {
+            loadToken()
+            if (token == null || state.value.conversation == null) openConversation()
+            val body = buildJsonObject {
+                reason?.trim()?.takeIf { it.isNotEmpty() }?.let { put("reason", it) }
+                phone?.trim()?.takeIf { it.isNotEmpty() }?.let { put("phone", it) }
+            }
+            var asked = chapter to heard
+            val json = inAnOpenConversation {
+                asked = chapter to heard
+                naming(404 to CnctErrorCode.HANDOVER_UNAVAILABLE, 409 to CnctErrorCode.CONVERSATION_CLOSED) {
+                    transport.post("/api/chat/public/handover", body = body, headers = tokenHeader())
+                }
+            }
+            val changes = asObject(json)["conversation"] as? JsonObject
+                ?: throw CnctException(
+                    "The server answered a hand-over without the conversation.",
+                    code = CnctErrorCode.BAD_RESPONSE,
+                )
+            val known = state.value.conversation
+            val conversation = mergeConversation(known, changes)
+            // The socket is often quicker than this answer. Somebody may have taken the chat by now, or
+            // closed it, and what was announced since is the newer word.
+            val overtaken = asked.second != heard && known?.withPerson == true
+            if (asked.first != chapter || hasEnded || overtaken) return@withContext known ?: conversation
+            patch { it.copy(conversation = conversation) }
+            val settled = state.value.conversation ?: conversation
+            emit(CnctChatEvent.ConversationUpdated(settled))
+            settled
+        }
+
     /**
      * Re-send a message that failed — the same words, the same files, the same choice. The same
      * `clientKey`, so the server cannot write it twice.
@@ -514,10 +703,16 @@ public class CnctChatClient(
     public suspend fun retry(clientKey: String): CnctChatMessage {
         val again = withContext(confined) {
             outgoing[clientKey] ?: state.value.messages.firstOrNull { it.clientKey == clientKey }?.let { message ->
-                Outgoing(message.body, message.attachments.map { it.id }, null)
+                Outgoing(message.body, message.attachments.map { it.id }, null, message.from)
             }
         } ?: throw CnctException("No message with that key.", code = CnctErrorCode.NOT_FOUND)
-        return send(again.body, again.attachmentIds, again.replyId, clientKey = clientKey)
+        return send(
+            again.body,
+            again.attachmentIds,
+            again.replyId,
+            clientKey = clientKey,
+            from = again.from ?: CnctChatAuthor.VISITOR,
+        )
     }
 
     /**
@@ -545,7 +740,16 @@ public class CnctChatClient(
     public suspend fun end(): Unit = withContext(confined) {
         loadToken()
         if (token == null) return@withContext
-        transport.post("/api/chat/public/close", headers = tokenHeader())
+        val before = chapter
+        left = before
+        try {
+            transport.post("/api/chat/public/close", headers = tokenHeader())
+        } catch (error: Exception) {
+            if (left == before) left = null
+            throw error
+        }
+        // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+        if (before != chapter || state.value.status == CnctChatStatus.ENDED) return@withContext
         closedUnderneath()
     }
 
@@ -568,6 +772,8 @@ public class CnctChatClient(
      * ([CnctErrorCode.CONVERSATION_CLOSED]), `413` too big ([CnctErrorCode.TOO_LARGE]), `415`/`422`
      * the wrong type ([CnctErrorCode.UNSUPPORTED_TYPE]). A code the server names itself wins. None of
      * them clears the session.
+     *
+     * After a conversation that is known to have closed, a new one is started for it.
      */
     public suspend fun upload(
         content: ByteArray,
@@ -605,22 +811,25 @@ public class CnctChatClient(
         requireSession()
         val name = filename.trim().ifEmpty { "file" }
         CnctAttachmentRules.check(name, size, type)?.let { throw it }
+        if (hasEnded) nextConversation()
+        val conversationId = state.value.conversation?.id.orEmpty()
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", name, onProgress?.let { CountingRequestBody(part, it) } ?: part)
             .build()
-        val json = try {
-            transport.upload("/api/chat/public/attachments", body, headers = tokenHeader())
-        } catch (error: CnctException) {
-            val refused = uploadRefusal(error)
-            if (refused.code == CnctErrorCode.CONVERSATION_CLOSED) closedUnderneath()
-            throw refused
+        val json = noticingTheEnd {
+            try {
+                transport.upload("/api/chat/public/attachments", body, headers = tokenHeader())
+            } catch (error: CnctException) {
+                throw uploadRefusal(error)
+            }
         }
         val attachment = (asObject(json)["attachment"] as? JsonObject)
             ?.let { decodeModel(CnctChatAttachment.serializer(), it) }
             ?.takeIf { it.id.isNotEmpty() }
             ?: throw CnctException("The server kept the file without saying which it was.", code = CnctErrorCode.BAD_RESPONSE)
         uploaded[attachment.id] = attachment
+        if (conversationId.isNotEmpty()) uploadedTo[attachment.id] = conversationId
         attachment
     }
 
@@ -693,25 +902,83 @@ public class CnctChatClient(
     // ── Internals ────────────────────────────────────────────────────────────────────────────────
 
     private suspend fun resumeHere(timezone: String?): Boolean {
+        if (!readBack(timezone)) return false
+        if (!hasEnded) connectNow()
+        return true
+    }
+
+    /**
+     * Another conversation has taken the place of the one that was here. [closed] is for one this client
+     * had not yet said was over.
+     */
+    private fun announceTheNext(closed: Boolean) {
+        announced = chapter
+        if (closed) emit(CnctChatEvent.Closed)
+        state.value.conversation?.let { emit(CnctChatEvent.ConversationUpdated(it)) }
+    }
+
+    /** Two conversations, as far as their ids say. A server from before they had ids says nothing. */
+    private fun differ(one: String?, other: String?) = !one.isNullOrEmpty() && !other.isNullOrEmpty() && one != other
+
+    /**
+     * The session as the server has it, into the state. False when there is none, or its token is dead,
+     * and forgotten. [connected] is a socket that has just signed in, and so belongs to whatever this
+     * reads; any other belongs to the conversation that was here before.
+     */
+    private suspend fun readBack(timezone: String?, connected: Boolean = false): Boolean {
         loadToken()
         if (token == null) return false
+        val reading = chapter
+        val asked = token
+        val since = heard
+        val over = hasEnded
         return try {
             val data = asObject(
                 transport.get("/api/chat/public/session", query = mapOf("timezone" to timezone), headers = tokenHeader()),
             )
-            adoptSession(data)
-            if (state.value.conversation?.status == CnctConversationStatus.CLOSED) {
+            // A new conversation began while this was being read, or the visitor signed in. What it read
+            // is about before.
+            if (reading != chapter || asked != token) return token != null
+            val known = open
+            val last = known ?: state.value.conversation?.id
+            // They wrote from another of their devices, and that began the next one.
+            val replaced = differ(last, (data["conversation"] as? JsonObject)?.string("id"))
+            // It closed while this was being read, so an answer that still calls it open is the older word.
+            if (hasEnded && !over && !replaced) return true
+            adoptSession(if (replaced) data else withNews(data, since))
+            val closed = state.value.conversation?.status == CnctConversationStatus.CLOSED
+            if (replaced) chapter += 1
+            if (closed || (replaced && !connected)) teardownSocket(conversationOver())
+            if (closed) {
+                closedByUs = true
+                open = null
                 patch { it.copy(status = CnctChatStatus.ENDED) }
-            } else {
-                connectNow()
+            } else if (state.value.status == CnctChatStatus.ENDED) {
+                patch { it.copy(status = CnctChatStatus.OFFLINE) }
+            }
+            // It closed while nobody was connected to hear so. Said now, or an app that acts on `Closed`
+            // would leave the customer talking to somebody who has gone.
+            if (replaced && !closed) {
+                announceTheNext(closed = known != null)
+            } else if (closed && known != null) {
+                emit(CnctChatEvent.Closed)
             }
             true
         } catch (error: CnctException) {
             if (!error.isUnauthenticated) throw error
+            // It is the token that went out with the request that is dead, maybe not the one held now.
+            if (asked != token) return token != null
             forgetSession()
             emit(CnctChatEvent.Unauthenticated)
             false
         }
+    }
+
+    /** A session read back, with what was announced of its conversation while it was being read. */
+    private fun withNews(data: JsonObject, since: Int): JsonObject {
+        val conversation = data["conversation"] as? JsonObject ?: return data
+        val newer = news.filterValues { it.first > since }.mapValues { it.value.second }
+        return if (newer.isEmpty()) data else JsonObject(data + ("conversation" to JsonObject(conversation + newer)))
     }
 
     private fun connectNow() {
@@ -774,7 +1041,7 @@ public class CnctChatClient(
                     // way to know how much. Refetching is the only answer that cannot be subtly wrong.
                     inside.launch {
                         try {
-                            resumeHere(deviceTimeZone())
+                            readBack(deviceTimeZone(), connected = true)
                         } catch (error: CnctException) {
                             log(CnctLogLevel.WARNING, "Could not reload the transcript after reconnecting", error)
                         }
@@ -809,6 +1076,12 @@ public class CnctChatClient(
                     val waiting = id?.let { awaiting.remove(it) }
                     if (id != null) {
                         awaitingTimers.remove(id)?.cancel()
+                        if (waiting != null && error.isOver) {
+                            // Not a failure yet: the send that is waiting takes it to a new conversation,
+                            // or says why it cannot.
+                            waiting.completeExceptionally(error)
+                            return
+                        }
                         // Leave the optimistic bubble in place but mark it, so a UI can offer a retry
                         // rather than making the words the person typed disappear.
                         markFailed(id)
@@ -872,12 +1145,15 @@ public class CnctChatClient(
                     if (changes != null) {
                         val conversation = mergeConversation(state.value.conversation, changes)
                         patch { it.copy(conversation = conversation) }
-                        emit(CnctChatEvent.ConversationUpdated(conversation))
+                        heard += 1
+                        changes.forEach { (field, value) -> news[field] = heard to value }
+                        emit(CnctChatEvent.ConversationUpdated(state.value.conversation ?: conversation))
+                        // The platform says it this way first, and `chat.closed` straight after.
+                        if (conversation.status == CnctConversationStatus.CLOSED) heardItClosed()
                     }
                 }
                 "chat.closed" -> {
-                    closedUnderneath()
-                    emit(CnctChatEvent.Closed)
+                    heardItClosed()
                 }
                 // An unknown frame is a newer server talking, not an error. Ignored on purpose.
                 else -> Unit
@@ -895,17 +1171,29 @@ public class CnctChatClient(
         socketSendSupported = false
         failAllAwaiting(CnctException("The connection dropped before that was sent.", code = CnctErrorCode.OFFLINE))
 
-        // 1008 is what the server closes with when the token did not resolve. Reconnecting would loop
-        // against a credential that will never work, so this is the one close that ends things rather
-        // than backing off.
         if (code == POLICY_VIOLATION) {
-            forgetSession()
-            emit(CnctChatEvent.Unauthenticated)
+            inside.launch { afterRefusal() }
             return
         }
         if (state.value.status != CnctChatStatus.ENDED) patch { it.copy(status = CnctChatStatus.OFFLINE) }
         emit(CnctChatEvent.Disconnected)
         scheduleReconnect()
+    }
+
+    /**
+     * **1008 is the server refusing the handshake, and it does that for two reasons**: the token is
+     * dead, or the conversation closed while nobody was connected. Only reading the session back tells
+     * them apart. A dead token is forgotten, a close is announced, and anything else is tried again
+     * after a pause rather than at once, because whatever refused this one may refuse the next.
+     */
+    private suspend fun afterRefusal() {
+        if (state.value.status != CnctChatStatus.ENDED) patch { it.copy(status = CnctChatStatus.OFFLINE) }
+        try {
+            if (!readBack(deviceTimeZone())) return
+        } catch (error: CnctException) {
+            log(CnctLogLevel.WARNING, "Could not learn why the chat socket was refused", error)
+        }
+        if (connection == null && !hasEnded) scheduleReconnect()
     }
 
     private fun scheduleReconnect() {
@@ -938,13 +1226,14 @@ public class CnctChatClient(
         keepAliveJob = null
     }
 
-    private fun teardownSocket() {
+    /** [reason] is what a send still waiting on this socket fails with. */
+    private fun teardownSocket(reason: CnctException = CnctException("Disconnected.", code = CnctErrorCode.OFFLINE)) {
         reconnectJob?.cancel()
         reconnectJob = null
         typingClearJob?.cancel()
         typingClearJob = null
         stopKeepAlive()
-        failAllAwaiting(CnctException("Disconnected.", code = CnctErrorCode.OFFLINE))
+        failAllAwaiting(reason)
         val closing = connection
         connection = null
         liveSocket = null
@@ -971,21 +1260,26 @@ public class CnctChatClient(
     /**
      * The conversation ended — the visitor pressed End, an operator closed it, the inbox's timer did,
      * or a send found it closed. The thread stays as it is and the socket goes; then the server is
-     * asked how it ended, because whether it can be rated is the server's to say.
+     * asked how it ended, because whether it can be rated is the server's to say. A send still in flight
+     * fails with that it is over, which is what takes it to the next conversation.
      */
     private fun closedUnderneath() {
         closedByUs = true
+        open = null
         val now = Instant.now()
         patch { current ->
             current.copy(
                 status = CnctChatStatus.ENDED,
                 theyAreTyping = false,
                 conversation = current.conversation?.let {
-                    it.copy(status = CnctConversationStatus.CLOSED, closedAt = it.closedAt ?: now)
+                    it.copy(
+                        status = CnctConversationStatus.CLOSED,
+                        closedAt = it.closedAt ?: now,
+                    )
                 },
             )
         }
-        teardownSocket()
+        teardownSocket(conversationOver())
         val id = state.value.conversation?.id?.takeIf { it.isNotEmpty() } ?: return
         inside.launch {
             try {
@@ -1000,6 +1294,12 @@ public class CnctChatClient(
                 log(CnctLogLevel.WARNING, "Could not learn how the conversation ended", error)
             }
         }
+    }
+
+    /** It closed, and a frame said so, or something said to it was refused. */
+    private fun heardItClosed() {
+        closedUnderneath()
+        emit(CnctChatEvent.Closed)
     }
 
     /** Fields of what is known about the conversation, overlaid with those the server just sent. */
@@ -1116,22 +1416,27 @@ public class CnctChatClient(
         }
     }
 
-    private suspend fun adoptSession(data: JsonObject) {
-        val fresh = data.string("token")
-        if (!fresh.isNullOrEmpty()) keepToken(fresh)
+    /** [begun] where this is a new conversation after one that ended, rather than more of the same. */
+    private suspend fun adoptSession(data: JsonObject, begun: Boolean = false) {
         val visitor = (data["visitor"] as? JsonObject)?.let { decodeModel(CnctChatVisitor.serializer(), it) }
         val conversation = (data["conversation"] as? JsonObject)?.let { decodeModel(CnctChatConversation.serializer(), it) }
         val transcript = (data["messages"] as? JsonArray)
             ?.filterIsInstance<JsonObject>()
             ?.map { decodeModel(CnctChatMessage.serializer(), it) }
         patch { current ->
+            // The old transcript stays behind. What the server never got comes along to a new
+            // conversation: still on its way, or failed, whose retry is the only way back for it.
+            val before = if (begun) current.messages.filter { it.pending || it.failed } else current.messages
             current.copy(
+                status = if (begun) CnctChatStatus.IDLE else current.status,
                 visitor = visitor ?: current.visitor,
-                conversation = conversation ?: current.conversation,
-                messages = transcript?.let { keepUnsent(it, current.messages) } ?: current.messages,
+                conversation = conversation ?: current.conversation?.takeIf { !begun },
+                messages = transcript?.let { keepUnsent(it, before) } ?: before,
                 error = null,
             )
         }
+        // After the transcript, so that what is said while the store writes is not replaced by it.
+        data.string("token")?.takeIf { it.isNotEmpty() }?.let { keepToken(it) }
     }
 
     /**
@@ -1147,9 +1452,11 @@ public class CnctChatClient(
 
     private suspend fun forgetSession() {
         token = null
+        open = null
         tokenLoaded = true
         outgoing.clear()
         uploaded.clear()
+        uploadedTo.clear()
         reported.clear()
         try {
             store.clear(storageKey)
@@ -1189,7 +1496,20 @@ public class CnctChatClient(
         "/api/chat/public/attachments/${CnctConfig.pathSegment(attachmentId)}"
 
     private fun patch(transform: (CnctChatState) -> CnctChatState) {
-        mutableState.update(transform)
+        mutableState.update { transform(it).let { next -> next.copy(conversation = next.conversation?.settled()) } }
+        if (!hasEnded) state.value.conversation?.let { open = it.id }
+    }
+
+    /**
+     * Where the app's own assistant answers, the team has the conversation from the hand-over until it
+     * closes. The server says so only once somebody has taken it, and goes on naming them after.
+     */
+    private fun CnctChatConversation.settled(): CnctChatConversation = when {
+        handover == null -> this
+        status == CnctConversationStatus.CLOSED ->
+            copy(withPerson = false, handover = handover.copy(waiting = false, position = null))
+        handover.waiting -> copy(withPerson = true)
+        else -> this
     }
 
     private fun fail(error: CnctException) {
@@ -1212,13 +1532,19 @@ public class CnctChatClient(
     }
 
     /** What a send asked for, kept so a retry asks for exactly the same again. */
-    private class Outgoing(val body: String, val attachmentIds: List<String>, val replyId: String?) {
+    private class Outgoing(
+        val body: String,
+        val attachmentIds: List<String>,
+        val replyId: String?,
+        val from: CnctChatAuthor?,
+    ) {
         /** The body `POST /messages` and the socket's `send` frame both take. */
         fun toJson(clientKey: String): JsonObject = buildJsonObject {
             put("body", body)
             put("clientKey", clientKey)
             if (attachmentIds.isNotEmpty()) putJsonArray("attachmentIds") { attachmentIds.forEach { add(JsonPrimitive(it)) } }
             replyId?.let { put("replyId", it) }
+            if (from == CnctChatAuthor.ASSISTANT) put("from", "assistant")
         }
     }
 
@@ -1247,7 +1573,14 @@ public class CnctChatClient(
         val TYPING_CLEARS_AFTER = 4.seconds
 
         /** What a flat `chat.conversation.updated` payload may change. */
-        val CONVERSATION_FIELDS = setOf("status", "withPerson", "assignee", "closedAt", "seenAt", "rating", "ratable")
+        val CONVERSATION_FIELDS = setOf("status", "withPerson", "assignee", "closedAt", "seenAt", "rating", "ratable", "handover")
+
+        /**
+         * The conversation being written to is not the visitor's any more: it closed, or a newer one has
+         * taken its place on another of their devices.
+         */
+        val CnctException.isOver: Boolean
+            get() = code == CnctErrorCode.CONVERSATION_CLOSED || code == CnctErrorCode.CONVERSATION_CHANGED
 
         /** The device's IANA time zone — `Asia/Bahrain` — or null where the platform will not say. */
         fun deviceTimeZone(): String? = try {

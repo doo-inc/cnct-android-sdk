@@ -55,5 +55,6 @@ release.
   keep it that way in every new type that holds one (session tokens included).
 - Error codes are the server's strings. Never rename one.
 - Bump `version` in `gradle.properties`, `CnctConfig.SDK_VERSION` and the CHANGELOG together (a test
-  checks the first two agree). Do not tag — releases are Isa's call.
+  checks the first two agree). Do not tag — Mazen approves
+  releases, each tag separately (since 2026-12-28).
 - Open a pull request into `main`; do not merge it.

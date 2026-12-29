@@ -43,8 +43,22 @@ class FakeHttp(private val answer: (Seen) -> Answer) {
 
     val seen = CopyOnWriteArrayList<Seen>()
 
+    private val inline = Inline()
+    private var holding = false
+    private var held: Runnable? = null
+
+    /** Keep the next request on the road until [letGo]: a phone's slow moment. */
+    fun holdNext() {
+        holding = true
+    }
+
+    fun letGo() {
+        held!!.run()
+        held = null
+    }
+
     val client: OkHttpClient = OkHttpClient.Builder()
-        .dispatcher(Dispatcher(Inline))
+        .dispatcher(Dispatcher(inline))
         .addInterceptor { chain ->
             val request = chain.request()
             val body = request.body?.let { Buffer().also(it::writeTo).readUtf8() } ?: ""
@@ -68,8 +82,15 @@ class FakeHttp(private val answer: (Seen) -> Answer) {
         }
         .build()
 
-    private object Inline : AbstractExecutorService() {
-        override fun execute(command: Runnable) = command.run()
+    private inner class Inline : AbstractExecutorService() {
+        override fun execute(command: Runnable) {
+            if (holding) {
+                holding = false
+                held = command
+            } else {
+                command.run()
+            }
+        }
 
         override fun shutdown() = Unit
 

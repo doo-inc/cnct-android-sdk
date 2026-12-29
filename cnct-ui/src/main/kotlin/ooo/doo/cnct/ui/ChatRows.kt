@@ -1,5 +1,6 @@
 package ooo.doo.cnct.ui
 
+import ooo.doo.cnct.CnctChatAuthor
 import ooo.doo.cnct.CnctChatMessage
 import ooo.doo.cnct.CnctChatSender
 import ooo.doo.cnct.CnctChatState
@@ -71,8 +72,8 @@ internal object ChatRows {
             val first = run.first()
             rows += Row.Group(
                 key = "g:" + identity(first),
-                mine = first.speaker == CnctSpeaker.CALLER,
-                speaker = first.speaker,
+                mine = first.isVisitors,
+                speaker = if (first.from == CnctChatAuthor.ASSISTANT) CnctSpeaker.AI else first.speaker,
                 sender = first.sender,
                 messages = run.toList(),
                 seen = false,
@@ -125,8 +126,9 @@ internal object ChatRows {
 
     /** Who a message is from, as one comparable string — what decides where a group starts. */
     fun signer(message: CnctChatMessage): String {
-        if (message.speaker == CnctSpeaker.CALLER) return "you"
-        val sender = message.sender ?: return if (message.speaker == CnctSpeaker.AI) "ai:" else "business"
+        if (message.isVisitors) return "you"
+        val byAssistant = message.speaker == CnctSpeaker.AI || message.from == CnctChatAuthor.ASSISTANT
+        val sender = message.sender ?: return if (byAssistant) "ai:" else "business"
         return "${sender.kind}:${sender.name.orEmpty()}:${sender.avatar ?: sender.mascot ?: ""}"
     }
 

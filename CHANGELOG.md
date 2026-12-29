@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.1.0
+
+For apps whose own assistant answers the customer, and that need a person from the team when one is
+asked for. Released together with the web and iOS SDKs, from Part 5 of `docs/chat-ui/SPEC.md`.
+
+### Added
+
+- **`handOver(reason, phone)`** asks for a person, both optional. It works where the inbox has **The
+  app's own assistant answers here** switched on, and fails with `CnctErrorCode.HANDOVER_UNAVAILABLE`
+  elsewhere. `state.canHandOver` says which.
+- **`conversation.handover`**, a `CnctChatHandover` with `waiting`, `agentsOnline` and `position`:
+  whether anybody is online and where the customer is in line, kept up to date while they wait. CNCT
+  says nothing to them, so the words are the app's.
+- **`send(text, from = CnctChatAuthor.ASSISTANT)`** marks a line of the app's own assistant. Messages
+  carry `from`, and the ready-made screen draws those lines on the team's side.
+
+### Changed
+
+- **A message sent after the conversation has closed is no longer refused.** The client starts a new
+  conversation for the same visitor and sends it there, under the same `clientKey`, and `upload` and
+  `handOver` start one too. A message carrying files still fails with `CONVERSATION_CLOSED`, because
+  files belong to the conversation they were uploaded to.
+- **`Closed` is also announced for a close this client missed**: when the session is read back, when the
+  next message is refused, or when the visitor has begun the next conversation on another device.
+- **A chat that closed while the connection was down no longer costs the visitor their session.** The
+  server refuses a socket for a closed conversation with the same code as for a dead token; the client
+  now reads the session back to tell the two apart.
+- A `409` on `send` is thrown as `CONVERSATION_CLOSED`. The error in `state` already said so; the one
+  thrown said `CONFLICT`.
+
+Needs nothing new from the server to keep working as 1.0.0 did.
+
 ## 1.0.0 — 2026-11-09
 
 Shipped together with the web and iOS SDKs' 1.0.0, from one spec (`docs/chat-ui/SPEC.md`): a

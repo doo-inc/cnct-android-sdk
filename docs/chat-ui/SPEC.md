@@ -351,3 +351,123 @@ value). Contrast rule for `onPrimary`.
   review of all three platforms together.
 - **Never name a client** in this repo: not in code, docs, commits, PR titles or descriptions. The
   custom theme in tests is "custom", not anybody's brand.
+
+---
+
+## Part 5 — 1.1: an app with an assistant of its own
+
+Some businesses run their own assistant inside their own app. The app talks to it directly, copies
+both sides of the exchange into CNCT, and needs a person from the team when the customer asks for one.
+**1.1.0** adds what such an app needs, on all three platforms together. Everything is additive, and the
+headless client carries it; the ready-made UI changes in one place, below.
+
+The inbox decides. "The app's own assistant answers here" is a setting of the inbox in the CNCT console,
+and everywhere else the calls below are refused and the state does not carry `handover`.
+
+### The hand-over state
+
+`conversation.handover` is `{ waiting, agentsOnline, position }`, and **absent where this chat cannot be
+handed over**: another inbox, or a server from before 1.1.
+
+| Field          | Meaning                                                                             |
+| -------------- | ----------------------------------------------------------------------------------- |
+| `waiting`      | a person was asked for, and nobody has taken the chat yet                           |
+| `agentsOnline` | somebody who can answer this inbox is online now, busy or not                       |
+| `position`     | place in line, 1 is next; null when not waiting, or where the inbox keeps no number |
+
+It arrives with the session, with the answer to `handOver`, and in `chat.conversation.updated` whenever
+the line moves or somebody comes online or leaves. It is replaced whole. Once a conversation is closed,
+the client holds `waiting`, `position` and `withPerson` cleared itself, whatever it is told: the server
+goes on naming who had it last.
+
+`canHandOver` is true when the current conversation carries it.
+
+`conversation.withPerson` says whose turn it is to answer. It is false while the app's assistant has the
+chat, and true from the hand-over until the conversation closes, waiting included. The server says it only
+once somebody has taken the chat, so the client holds it true itself while `waiting` is. The ready-made
+UI's "Someone from the team is with you" waits until somebody is.
+
+### `handOver({ reason?, phone? })`
+
+`POST /api/chat/public/handover` with `{ reason?, phone? }`, both optional, answers `{ conversation }`,
+which is merged into the state and announced as a conversation change. Starts a conversation first where
+there is none, as `ensureSession` does. Asking twice is safe: the second answer says how it stands.
+
+The socket is often quicker than this answer. Where the conversation has closed, been replaced, or been
+announced as the team's while the call was out, the state already holds the newer word: the answer is not
+laid over it, and the call returns what the state says.
+
+The number is shown to the team as given and unchecked. The words the customer reads while they wait are
+the app's: CNCT says nothing to them.
+
+Refusals: `handover_unavailable` where this inbox does not take one. A `404` with no `code` is the same
+thing from a server older than this, and gets the same code. `409` with no `code` is
+`conversation_closed`, and is handled as below.
+
+### Who is speaking
+
+`send` takes `from`: `visitor` (the default) or `assistant`, sent as `from` in the message body and the
+socket's `send` frame, and only when it is `assistant`. The bubble carries it, a retry sends it again,
+and the server's copy comes back with it. An inbox that is not set up for it ignores it and keeps the
+line as the customer's.
+
+**In the ready-made UI**, a message with `from: assistant` is drawn on the team's side, as an unnamed
+assistant's.
+
+### Writing into a conversation that has ended
+
+The server refuses a message, a file or a hand-over into a closed conversation, and it always will. The
+client does what an app would do: it starts a new conversation for the same visitor and sends the same
+thing again, once, with the same `clientKey`.
+
+- It happens when the state already says closed, and when the refusal is how the client finds out:
+  `conversation_closed` or `conversation_changed`, from the socket or as a `409`.
+- **Where the refusal is how it finds out, `closed` is announced first**, so an app that hands the
+  customer back to its assistant on `closed` does so for this message too. Then the new conversation is
+  announced as a conversation change. A message still in flight when the conversation closes goes the
+  same way.
+- The new conversation starts without the old transcript. What the server never got comes along: the
+  bubbles being sent stay on screen throughout, and those that had failed keep their retry. Several sent
+  at once share one new conversation.
+- **A message that carries files is not moved.** A file belongs to the conversation it was uploaded to.
+  It fails with `conversation_closed`, whoever ended the conversation; upload the files again and send. `upload` itself starts a new
+  conversation when the current one is known to have ended. Refused, either is still how the client may
+  find out, and `closed` is announced before it fails.
+- If starting fails, the message fails with that error, and its retry tries all of it again.
+
+### Hearing about a close that was missed
+
+A phone in a pocket has no socket. When a session is read back and a conversation the client knew as open
+turns out to be closed, `closed` is announced then. That holds when signing in is what read it back.
+
+**The customer may have written from another device**, which begins the next conversation. When what is
+read back, or what `start` answers with, is another conversation than the one known to be open, that one
+is over: `closed` is announced for it, then the new one as a conversation change, and a socket opened for
+the old one is replaced.
+
+A session read back is let go when a new conversation has begun since it was asked for, when the
+conversation has closed since, or when the token it was asked with is no longer the one held. Anything else
+announced of the conversation since then is laid over it. Where no token is held any more, the answer to the
+reading is that there is no session. A `401` counts only against the token that was sent.
+
+**A refused handshake (`1008`) is not proof of a dead token.** The server refuses a socket for a
+conversation that has closed with the same code. The client reads the session back to find out: a `401`
+forgets the token and announces `unauthenticated`, a closed conversation is announced as above and keeps
+the visitor, and anything else is tried again after the usual pause.
+
+However it is heard (a status of `CLOSED`, `chat.closed`, a refusal, the session read back), `closed` is
+announced once per conversation. The server hangs up straight after `chat.closed`, so the client drops
+the socket itself at that moment, and a message still waiting on it goes to the new conversation. The
+visitor's own `end()` is the exception: what was in flight then, over either transport, fails as `offline`
+and begins nothing, and the answer to `end()` never closes a conversation that began in the meantime.
+
+### Unit tests (at least)
+
+`handover` read from the session, the call and the frame, and absent elsewhere. The request's body, both
+optional fields, and the two refusals. `from` on the wire over both transports, on the bubble, and on a
+retry. A message into a closed conversation, known and discovered, over both transports: one new
+conversation, the same `clientKey`, `closed` once, no failed bubble. Two at once share one start. Files
+are not moved. A second refusal is not retried again. A missed close is announced once, and so is one
+whose successor began elsewhere. A late hand-over answer does not undo a newer frame. A late `401` does
+not forget a newer token, and one that comes after the token was forgotten says there is no session. A close
+or a take-over heard while the session is being read is not undone by it. `end()` with a message in flight over HTTP begins nothing.

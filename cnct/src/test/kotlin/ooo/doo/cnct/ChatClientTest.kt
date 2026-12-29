@@ -279,6 +279,7 @@ class ChatClientTest {
 
     @Test
     fun `a 1008 close forgets the session instead of looping on a dead token`() = runTest {
+        resumeStatus = 401
         val store = CnctTokenStore.memory()
         val chat = clientWith(store)
         chat.boot()
@@ -489,7 +490,7 @@ class ChatClientTest {
 
         val error = assertFailsWith<CnctException> { chat.send("Hello?") }
 
-        assertEquals(CnctErrorCode.CONFLICT, error.code)
+        assertEquals(CnctErrorCode.CONVERSATION_CLOSED, error.code)
         assertEquals(CnctErrorCode.CONVERSATION_CLOSED, chat.state.value.error?.code)
     }
 

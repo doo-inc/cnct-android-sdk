@@ -122,8 +122,10 @@ internal class ChatController(
     fun open(): Job = scope.launch {
         mutablePhase.value = Phase.Loading
         scope.launch {
-            // The stored session was refused and cleared: back to the start, as a stranger.
             client.events.collect { event ->
+                // What was uploaded to that conversation cannot be sent in the next one.
+                if (event is CnctChatEvent.Closed) dropUploads()
+                // The stored session was refused and cleared: back to the start, as a stranger.
                 if (event is CnctChatEvent.Unauthenticated && mutablePhase.value == Phase.Chat) {
                     mutableUploads.value = emptyList()
                     mutablePhase.value = if (asksForDetails()) Phase.Details else Phase.Chat
@@ -255,6 +257,7 @@ internal class ChatController(
                 // The bubble stays, marked, with its own retry; a word under the thread says why.
                 mutableNotice.value = when {
                     error.code == CnctErrorCode.RATE_LIMITED -> Notice.Word(R.string.cnct_slow_down)
+                    error.code == CnctErrorCode.CONVERSATION_CLOSED && files.isNotEmpty() -> notSent(files.first().name)
                     error.code == CnctErrorCode.CONFLICT || error.code == CnctErrorCode.CONVERSATION_CLOSED -> null
                     else -> Notice.Server(error.message)
                 }
@@ -283,11 +286,18 @@ internal class ChatController(
         scope.launch {
             try {
                 client.retry(clientKey)
-            } catch (_: CnctException) {
-                // Still marked on screen, with the retry still there.
+            } catch (error: CnctException) {
+                // Still marked on screen, with the retry still there. Files from a conversation that has
+                // ended are the one thing it cannot send, so that is said.
+                if (error.code == CnctErrorCode.CONVERSATION_CLOSED) {
+                    val message = client.state.value.messages.firstOrNull { it.clientKey == clientKey }
+                    message?.attachments?.firstOrNull()?.let { mutableNotice.value = notSent(it.filename.orEmpty()) }
+                }
             }
         }
     }
+
+    private fun notSent(name: String) = Notice.Word(R.string.cnct_upload_failed, listOf(name))
 
     fun typing() {
         if (client.hasSession && client.state.value.isLive) client.typing()
@@ -367,7 +377,9 @@ internal class ChatController(
             } catch (_: Exception) {
                 // Only a cache: it will be downloaded instead.
             }
-            change { it.copy(status = UploadStatus.DONE, progress = 1f, attachment = attachment) }
+            // Closed while the answer was on its way: it went to a conversation that is over.
+            val status = if (client.state.value.isLive) UploadStatus.DONE else UploadStatus.FAILED
+            change { it.copy(status = status, progress = 1f, attachment = attachment) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: CnctException) {
@@ -386,6 +398,19 @@ internal class ChatController(
         }
     }
 
+    /** The conversation is over, and its files with it. The first is named, so its going is not a mystery. */
+    private fun dropUploads() {
+        val lost = mutableUploads.value.firstOrNull() ?: return
+        clearUploads()
+        mutableNotice.value = notSent(lost.name)
+    }
+
+    private fun clearUploads() {
+        uploadJobs.values.forEach { it.cancel() }
+        uploadJobs.clear()
+        mutableUploads.value = emptyList()
+    }
+
     fun removeUpload(key: Long) {
         uploadJobs.remove(key)?.cancel()
         mutableUploads.update { tray -> tray.filterNot { it.key == key } }
@@ -395,6 +420,7 @@ internal class ChatController(
 
     fun end() {
         confirmingEnd.value = false
+        clearUploads()
         scope.launch {
             try {
                 client.end()
@@ -402,9 +428,6 @@ internal class ChatController(
             } catch (_: CnctException) {
                 // Ending is the visitor's way out; it should never be the thing that fails loudly.
             }
-            uploadJobs.values.forEach { it.cancel() }
-            uploadJobs.clear()
-            mutableUploads.value = emptyList()
         }
     }
 

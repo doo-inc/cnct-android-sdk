@@ -3,8 +3,8 @@
 The official CNCT SDK for Android and Kotlin: a ready-made chat screen a business can brand, and
 under it a headless client for live chat, bookings and tickets against a CNCT workspace.
 
-> **Status: 1.0.0, tagged 2026-11-09.** Built from the same spec as the web and iOS SDKs
-> ([`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md)), which ship 1.0.0 together. Install the `v1.0.0`
+> **Status: 1.1.0.** Built from the same spec as the web and iOS SDKs
+> ([`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md)), which ship 1.1.0 together. Install the `v1.1.0`
 > tag, not `main`.
 
 Three artifacts, so an app takes only what it uses:
@@ -44,13 +44,13 @@ and in the app module, one of:
 ```kotlin
 dependencies {
     // The chat screen. Brings cnct-android and cnct with it.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct-ui:v1.0.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct-ui:v1.1.0")
 
     // Or headless: the client and the Keystore token store, and your own interface.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct-android:v1.0.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct-android:v1.1.0")
 
     // Or on a server, or anywhere else on the JVM: the core alone.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct:v1.0.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct:v1.1.0")
 }
 ```
 
@@ -410,11 +410,12 @@ it acts on.
 | --------------- | ------------------------------------------------------------------------------ |
 | `status`        | `IDLE` → `CONNECTING` / `LIVE` / `OFFLINE`, and `ENDED` once closed             |
 | `inbox`         | What `boot()` returned                                                         |
-| `conversation`  | `status`, `startedAt`, and `withPerson` — somebody is on the thread, never who  |
+| `conversation`  | `status`, `startedAt`, `withPerson` — the team has the thread — and `handover`  |
 | `messages`      | Oldest first, with `pending` and `failed` on the visitor's own                  |
 | `theyAreTyping` | True while the other side is typing; clears itself                             |
 | `error`         | The last failure, or null                                                       |
 | `canSend`       | Whether there is a conversation to type into                                   |
+| `canHandOver`   | Whether [a person can be asked for](#an-app-with-an-assistant-of-its-own)       |
 
 `OFFLINE` is not an error state. The transcript is still true, sends still go over HTTP, and a
 reconnect is already backing off towards its next attempt.
@@ -444,7 +445,7 @@ bubble. That `else` branch is the whole of what an older app needs. An unrecogni
 Times are `Instant`s: format them on the customer's clock (`ZoneId.systemDefault()`), not the
 business's.
 
-### Three things it does for you
+### Four things it does for you
 
 **A reconnect reloads.** The platform's fan-out replays nothing after a drop — deliberately — so this
 client refetches the whole transcript every time it reconnects rather than splicing a gap it cannot
@@ -460,6 +461,46 @@ one. That is what makes `send()` safe to reject on a timeout: a failed bubble st
 over the socket where that is offered and fall back to `POST /api/chat/public/messages` where it is
 not — which covers both an older server and the ordinary case of the socket being between
 connections. Nothing in your code changes either way.
+
+**Nothing written after a close is lost.** The server refuses to write into a conversation that has
+ended. `send` then starts a new one for the same visitor and sends the message there, under the same
+`clientKey`. If the refusal is how the client learns of the close, `Closed` is announced first. A
+message with files is the exception: they belong to the conversation they were uploaded to, so it
+fails with `CONVERSATION_CLOSED` and you upload them again.
+
+### An app with an assistant of its own
+
+If your own assistant answers inside your app, CNCT can hold the whole exchange and hand the customer
+to a person when they ask. Turn on **The app's own assistant answers here** in the inbox's settings in
+the CNCT console, then copy both sides in and ask for a person when the time comes:
+
+```kotlin
+chat.send("Why did my bill go up?")                                            // the customer
+chat.send("You added roaming on the 3rd.", from = CnctChatAuthor.ASSISTANT)    // your assistant
+
+chat.handOver(reason = "Disputes a roaming charge", phone = "33112233")        // both optional
+```
+
+While they wait, `state.value.conversation?.handover` has `waiting`, `agentsOnline` and `position`. It
+updates as the line moves, and `position` is null where the inbox keeps no number. **CNCT says nothing
+to the customer**, so the words are yours: "You are second in line", or "Nobody is in until 9". The
+phone number is shown to the agent as given and unchecked.
+
+One field decides who answers the customer's next message:
+
+```kotlin
+chat.send(text)
+if (chat.state.value.conversation?.withPerson != true) askYourAssistant(text)
+```
+
+`withPerson` is true from the hand-over until the conversation closes, the wait included. When the
+agent closes it, `Closed` is announced and the customer is back with your assistant; what they write
+next starts a new conversation.
+
+- Do not call `end()` while a customer is waiting for a person or talking to one. It closes the chat
+  for the agent as well.
+- `state.canHandOver` is false on an inbox without the setting, where `handOver` fails with
+  `HANDOVER_UNAVAILABLE` and `from` is ignored.
 
 ### Threads, scopes and the lifecycle
 
