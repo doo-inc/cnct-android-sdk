@@ -1,5 +1,6 @@
 package ooo.doo.cnct.ui
 
+import ooo.doo.cnct.CnctChatAuthor
 import ooo.doo.cnct.CnctChatConversation
 import ooo.doo.cnct.CnctChatMessage
 import ooo.doo.cnct.CnctChatSender
@@ -52,6 +53,20 @@ class ChatRowsTest {
             }
         }
         assertEquals(listOf("day", "system", "day", "group:q1,q2", "group:a1", "group:s1,s2", "group:o1", "typing"), shape)
+    }
+
+    @Test
+    fun `a line the app sent for its own assistant is drawn on the team's side`() {
+        val state = CnctChatState(
+            status = CnctChatStatus.LIVE,
+            messages = listOf(
+                message("q1", CnctSpeaker.CALLER, minute = 1),
+                message("a1", CnctSpeaker.CALLER, minute = 2).copy(from = CnctChatAuthor.ASSISTANT),
+            ),
+        )
+        val groups = ChatRows.of(state, zone).filterIsInstance<Row.Group>()
+        assertEquals(listOf(true, false), groups.map { it.mine })
+        assertTrue(ChatRows.isAssistant(groups[1].speaker, groups[1].sender))
     }
 
     @Test

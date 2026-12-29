@@ -280,7 +280,7 @@ private fun Conversation(controller: ChatController, state: CnctChatState, onClo
     val rows = remember(state, zone) { ChatRows.of(state, zone, state.inbox?.greeting) }
     val conversation = state.conversation
     val extras = buildList {
-        val spoke = state.messages.any { it.speaker == CnctSpeaker.CALLER && !it.pending }
+        val spoke = state.messages.any { it.isVisitors && !it.pending }
         if (justNamed != null) {
             add(Extra.Thanks(justNamed!!))
         } else if (conversation != null && spoke && state.visitor?.anonymous == true && state.isLive) {
@@ -380,13 +380,15 @@ private fun Header(controller: ChatController, state: CnctChatState, onClose: ((
     val theme = look.theme
     val words = look.words
     val conversation = state.conversation
-    val assistant = if (conversation?.withPerson == true) null else lastAssistant(state)
+    // The team's while they wait as well, but nobody is with them yet.
+    val withPerson = conversation?.withPerson == true && conversation.handover?.waiting != true
+    val assistant = if (withPerson) null else lastAssistant(state)
     val availability = state.inbox?.availability
     val line = when {
         conversation != null && !state.isLive -> look.format.ended(conversation.closedAt ?: conversation.startedAt)
         conversation?.assignee != null -> words(R.string.cnct_with_person)
         assistant == true -> words(R.string.cnct_ai_assistant) + " · " + words(R.string.cnct_team_can_help)
-        conversation?.withPerson == true -> words(R.string.cnct_with_person)
+        withPerson -> words(R.string.cnct_with_person)
         else -> look.format.availability(availability)
     }
     val presence = availability?.open?.takeIf { state.isLive && conversation?.assignee == null }

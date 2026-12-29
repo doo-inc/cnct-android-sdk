@@ -19,7 +19,7 @@ public enum class CnctChatStatus {
      */
     OFFLINE,
 
-    /** The conversation is closed. It cannot be reopened; `start()` a new one. */
+    /** The conversation is closed. It cannot be reopened; `start()` or `send()` begins a new one. */
     ENDED,
 }
 
@@ -52,6 +52,9 @@ public data class CnctChatState(
         get() = status != CnctChatStatus.IDLE &&
             status != CnctChatStatus.ENDED &&
             conversation?.status != CnctConversationStatus.CLOSED
+
+    /** True when [CnctChatClient.handOver] works here: the inbox is one where the app's own assistant answers. */
+    public val canHandOver: Boolean get() = conversation?.handover != null
 
     /** Messages that failed to send and are waiting for a retry. */
     public val failed: List<CnctChatMessage> get() = messages.filter { it.failed }
@@ -113,7 +116,7 @@ public data class CnctChatState(
     public val seen: Boolean
         get() {
             val last = messages.lastOrNull() ?: return false
-            if (last.speaker != CnctSpeaker.CALLER || last.pending || last.failed || last.id.startsWith("pending_")) return false
+            if (!last.isVisitors || last.pending || last.failed || last.id.startsWith("pending_")) return false
             val at = conversation?.seenAt ?: return false
             return !at.isBefore(last.createdAt)
         }
@@ -174,10 +177,17 @@ public sealed interface CnctChatEvent {
     /** The other side is typing. */
     public data object TypingReceived : CnctChatEvent
 
-    /** The conversation changed — assigned to somebody, snoozed, reopened. */
+    /**
+     * The conversation changed — assigned to somebody, snoozed, reopened, the line moved — or a new one
+     * began because something was sent after the last one closed.
+     */
     public data class ConversationUpdated(public val conversation: CnctChatConversation) : CnctChatEvent
 
-    /** The conversation was closed, by the visitor or by the business. */
+    /**
+     * The conversation was closed, by the visitor or by the business. Said late rather than never: a
+     * close that happened while there was no socket is announced when the session is read back, or when
+     * the next message is refused.
+     */
     public data object Closed : CnctChatEvent
 
     /** Something failed. Also in [CnctChatState.error]. */

@@ -79,8 +79,17 @@ public object CnctErrorCode {
     /** The message body was over the four-thousand-character limit. */
     public const val TOO_LARGE: String = "too_large"
 
-    /** The conversation has ended. Start a new one; it cannot be reopened from this side. */
+    /**
+     * The conversation has ended, and cannot be reopened from this side. `send` and `handOver` start a
+     * new one by themselves, so this is left for a message carrying files.
+     */
     public const val CONVERSATION_CLOSED: String = "conversation_closed"
+
+    /**
+     * This chat cannot be handed to a person from the app. The inbox is not set up for it, or the
+     * server is older than the call.
+     */
+    public const val HANDOVER_UNAVAILABLE: String = "handover_unavailable"
 
     /**
      * The request collided with something that already exists or has already moved on — a slot

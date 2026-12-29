@@ -324,6 +324,34 @@ public data class CnctChatRating(
     public val ratedAt: Instant? = null,
 )
 
+/**
+ * How a chat stands with the team, on an inbox where the app's own assistant answers and a person is
+ * asked for with [CnctChatClient.handOver]. The words a customer reads while they wait are the app's to
+ * choose: CNCT tells them nothing.
+ */
+@Serializable
+public data class CnctChatHandover(
+    /** A person was asked for, and nobody has taken the chat yet. */
+    public val waiting: Boolean = false,
+    /** Somebody who can answer this inbox is online now, busy or not. */
+    public val agentsOnline: Boolean = false,
+    /** Place in line; 1 is next. Null when not waiting, or where the inbox keeps no number. */
+    public val position: Int? = null,
+)
+
+/**
+ * Who is speaking on the visitor's side of the wire: the customer, or the app's own assistant, whose
+ * lines the app copies in so that a person can read the whole exchange.
+ */
+@Serializable
+public enum class CnctChatAuthor {
+    @SerialName("visitor")
+    VISITOR,
+
+    @SerialName("assistant")
+    ASSISTANT,
+}
+
 /** The state of the visitor's own conversation. */
 @Serializable
 public data class CnctChatConversation(
@@ -333,8 +361,10 @@ public data class CnctChatConversation(
     @Serializable(with = InstantOrNowSerializer::class)
     public val startedAt: Instant = Instant.now(),
     /**
-     * True when somebody — an operator or the assistant — is on this thread. [assignee] says who,
-     * by first name, when it is a person who took it.
+     * True when the team has this thread; [assignee] says who, by first name, when a person took it.
+     * Where the app's own assistant answers, that is from [CnctChatClient.handOver] until the
+     * conversation closes, the wait included — so this one field says whether the customer's next
+     * message is for the team or for the app's assistant.
      */
     public val withPerson: Boolean = false,
     /** When it closed. Null while it is open. */
@@ -360,6 +390,11 @@ public data class CnctChatConversation(
      */
     @Serializable(with = InstantOrNullSerializer::class)
     public val seenAt: Instant? = null,
+    /**
+     * Whether anybody is online and where the visitor is in line. **Null where this chat cannot be
+     * handed over**: another inbox, or a server older than the call.
+     */
+    public val handover: CnctChatHandover? = null,
 ) {
     /** False once it has closed. A conversation the visitor cannot write in any more. */
     public val isLive: Boolean get() = status != CnctConversationStatus.CLOSED
@@ -503,7 +538,19 @@ public data class CnctChatMessage(
      */
     @Transient
     public val failed: Boolean = false,
+    /**
+     * [CnctChatAuthor.ASSISTANT] on a line the app sent for its own assistant. [speaker] stays
+     * [CnctSpeaker.CALLER], because it came from the customer's device; this is what says the customer
+     * did not write it. Null otherwise.
+     */
+    public val from: CnctChatAuthor? = null,
 ) {
+    /**
+     * True for the customer's own words: theirs by [speaker], and not a line the app copied in for its
+     * assistant from the same device.
+     */
+    public val isVisitors: Boolean get() = speaker == CnctSpeaker.CALLER && from != CnctChatAuthor.ASSISTANT
+
     /**
      * What to render this as. Unrecognised card types arrive as [CnctMessageType.OTHER]; [body] is
      * always safe to show.
@@ -539,6 +586,7 @@ public data class CnctChatMessage(
             clientKey: String,
             body: String,
             attachments: List<CnctChatAttachment> = emptyList(),
+            from: CnctChatAuthor? = null,
         ): CnctChatMessage = CnctChatMessage(
             id = "pending_$clientKey",
             speaker = CnctSpeaker.CALLER,
@@ -548,6 +596,7 @@ public data class CnctChatMessage(
             clientKey = clientKey,
             attachments = attachments,
             pending = true,
+            from = from,
         )
     }
 }
