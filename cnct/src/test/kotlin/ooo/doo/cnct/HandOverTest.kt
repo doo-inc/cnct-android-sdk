@@ -433,6 +433,38 @@ class HandOverTest {
     }
 
     @Test
+    fun `announces the visitor's own end where the answer gets here before the frame`() = runTest {
+        val chat = started()
+        val watch = Watch(this, chat)
+        // Answered with no frame sent yet, which is an order a real network gives too.
+        inbox.endConversation(silently = true)
+        inbox.stub("POST close", 200, """{"ok":true}""")
+        chat.end()
+        runCurrent()
+        assertEquals(listOf("closed"), watch.said)
+        inbox.endConversation()
+        runCurrent()
+        assertEquals(listOf("closed"), watch.said)
+        assertEquals(CnctChatStatus.ENDED, chat.state.value.status)
+    }
+
+    @Test
+    fun `and once where the frame gets here first`() = runTest {
+        val chat = started()
+        val watch = Watch(this, chat)
+        inbox.server.holdNext()
+        val ending = async { chat.end() }
+        runCurrent()
+        inbox.endConversation()
+        runCurrent()
+        assertEquals(CnctChatStatus.ENDED, chat.state.value.status)
+        inbox.server.letGo()
+        ending.await()
+        runCurrent()
+        assertEquals(listOf("conversation conv_1", "closed"), watch.said)
+    }
+
+    @Test
     fun `is not closed by the answer to an end that the next conversation overtook`() = runTest {
         val chat = started()
         inbox.server.holdNext()

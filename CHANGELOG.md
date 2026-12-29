@@ -24,6 +24,8 @@ asked for. Released together with the web and iOS SDKs, from Part 5 of `docs/cha
   files belong to the conversation they were uploaded to.
 - **`Closed` is also announced for a close this client missed**: when the session is read back, when the
   next message is refused, or when the visitor has begun the next conversation on another device.
+- **`Closed` is announced every time the visitor ends the conversation with `end()`.** It was missed
+  whenever the server's answer arrived before the socket's word for it.
 - **A chat that closed while the connection was down no longer costs the visitor their session.** The
   server refuses a socket for a closed conversation with the same code as for a dead token; the client
   now reads the session back to tell the two apart.
