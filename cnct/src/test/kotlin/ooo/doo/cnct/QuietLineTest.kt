@@ -170,6 +170,20 @@ class QuietLineTest {
     }
 
     @Test
+    fun `resume replaces it even where reading the session back fails`() = runTest {
+        val chat = started()
+        lines[0].cut = true
+        slept = 5.minutes.inWholeMilliseconds
+        inbox.stub("GET session", 503, """{"error":"No."}""")
+
+        assertTrue(runCatching { chat.resume() }.exceptionOrNull() is CnctException)
+        pass(1.seconds)
+
+        assertEquals(2, lines.size)
+        assertEquals(CnctChatStatus.LIVE, chat.state.value.status)
+    }
+
+    @Test
     fun `resume asks when it was heard from a moment ago`() = runTest {
         val chat = started()
         chat.resume()

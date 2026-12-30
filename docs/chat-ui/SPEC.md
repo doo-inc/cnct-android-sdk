@@ -482,7 +482,8 @@ within the connect timeout, and to a `ping` within 10 seconds. A socket that giv
   over HTTP.
 - **`resume()` does not trust a socket it finds open.** Timers do not run while an app sleeps. Where
   nothing has been heard for longer than a ping and its answer take, the socket is replaced at once;
-  otherwise it is pinged. An app that calls `disconnect()` on its way to the background and `resume()` on
+  otherwise it is pinged. Either comes before the session is read back, which may go over a connection that
+  died with the socket. An app that calls `disconnect()` on its way to the background and `resume()` on
   its way back is right as well.
 - **The reload a connection starts with is tried until it works**, because what was missed is nowhere else.
   What killed the socket may have killed the HTTP connections kept beside it. iOS and Android let go of
@@ -504,6 +505,6 @@ or a take-over heard while the session is being read is not undone by it. `end()
 `end()` announces `closed` once, whichever of its answer and the frame is first.
 
 A line cut under an open socket: replaced after an unanswered ping, the message in flight and one sent in
-between both through on the next, `resume()` after a sleep and a moment later, a handshake nobody answers,
+between both through on the next, `resume()` after a sleep, where its own read fails too, and a moment later, a handshake nobody answers,
 messages over HTTP where no socket ever signs in, a reload that fails once, and nothing after
 `disconnect()`. A server that answers pings and not the send keeps its socket.

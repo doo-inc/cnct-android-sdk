@@ -180,6 +180,9 @@ public class CnctChatClient(
     /** From a socket that took sends going quiet to the next one signing in. What is sent waits for it. */
     private var replacing = false
 
+    /** Letting go of the HTTP connections kept beside a socket that went quiet. */
+    private var lettingGo: Job? = null
+
     /** When this socket last said anything, or was opened. */
     private var heardAt = 0L
 
@@ -920,11 +923,11 @@ public class CnctChatClient(
     // ── Internals ────────────────────────────────────────────────────────────────────────────────
 
     private suspend fun resumeHere(timezone: String?): Boolean {
+        // First, because the read may go over a connection that died with the socket, and wait on it.
+        doubtTheLine()
+        lettingGo?.join()
         if (!readBack(timezone)) return false
-        if (!hasEnded) {
-            doubtTheLine()
-            connectNow()
-        }
+        if (!hasEnded) connectNow()
         return true
     }
 
@@ -1325,7 +1328,7 @@ public class CnctChatClient(
         if (tookSends) replacing = true else failAllAwaiting(notSent())
         quiet.socket?.let { closeQuietly(it) }
         // Closing a connection writes to it, which Android does not allow on the main thread.
-        inside.launch(Dispatchers.IO) { transport.connectAfresh() }
+        lettingGo = inside.launch(Dispatchers.IO) { transport.connectAfresh() }
         lineLost()
     }
 
