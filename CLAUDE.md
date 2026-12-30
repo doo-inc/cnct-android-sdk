@@ -24,7 +24,8 @@ Flutter SDK (`doo-inc/cnct-flutter-sdk`) is the reference for the headless agent
   `choose`, `identify`, `conversations` / `conversation`, `read`, `rate`, `updateProfile`, and the
   `chat.message.updated` / `chat.read` frames.
 - **`:cnct-android`**: `CnctKeystoreTokenStore` (Android Keystore AES-GCM, ciphertext in
-  `SharedPreferences`, not `security-crypto`). Robolectric tests.
+  `SharedPreferences`, not `security-crypto`). Robolectric tests, and `src/androidTest`: the client on a
+  real Android, against a server inside the test. CI runs those on two emulators.
 - **`:cnct-ui`**: `CnctChat` / `CnctChatActivity` / `CnctChatTheme` / `CnctChatFixture` — SPEC Part 2.
   Strings are generated from `docs/chat-ui/strings.json` (`./gradlew :cnct-ui:generateCnctStrings`;
   `StringTableTest` fails until you do). Screenshots: `ChatScreenshotTest` with Roborazzi, uploaded by

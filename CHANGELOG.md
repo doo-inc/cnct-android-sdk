@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.1
+
+Fixes, on all three platforms together. Nothing an app calls has changed.
+
+### Fixed
+
+- **A connection that died without a word is noticed and replaced.** A phone that changed networks, or
+  slept, could be left with a socket that still called itself open: every message failed with `TIMEOUT`,
+  and neither replies nor the close arrived until the app called `disconnect()` and `resume()`. The client
+  now expects an answer to its pings, sends one beside every message, and opens another connection when
+  none comes. A message caught in between is sent again on that one, usually within 11 seconds.
+- **The reload after a reconnect is tried until it works.** Failed once, it left out whatever had been said
+  while the connection was down.
+- **`resume()` no longer trusts a connection it finds open.** One that has been silent for as long as an app
+  sleeps is replaced at once, and any other is asked.
+- **A conversation that has closed stays closed on screen.** Reading it back to learn whether it can be
+  rated could show it as open, and as a person's, while the client was already treating it as over.
+
 ## 1.1.0
 
 For apps whose own assistant answers the customer, and that need a person from the team when one is

@@ -110,9 +110,13 @@ class FakeHttp(private val answer: (Seen) -> Answer) {
  * [sent] is every frame the client wrote, in order; [push] delivers one to it; [serverClose] ends
  * the connection with a code, which is how the 1008 path gets tested without a server that refuses
  * a token. The same socket answers every connection attempt, as the Flutter suite's does.
+ *
+ * A ping is answered, and counted in [pings] rather than kept in [sent]: it goes out beside whatever a
+ * test is about.
  */
 class FakeSocket : CnctSocket {
     val sent = CopyOnWriteArrayList<String>()
+    var pings = 0
     var closed: Int? = null
     var opened = 0
     var url: String? = null
@@ -131,7 +135,12 @@ class FakeSocket : CnctSocket {
 
     fun serverClose(code: Int?) = listener!!.onClosed(code, null)
 
-    override fun send(text: String): Boolean = sent.add(text)
+    override fun send(text: String): Boolean {
+        if (text != """{"type":"ping"}""") return sent.add(text)
+        pings++
+        push("""{"type":"pong"}""")
+        return true
+    }
 
     override fun close(code: Int, reason: String?) {
         closed = code

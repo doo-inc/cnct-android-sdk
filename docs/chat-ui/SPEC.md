@@ -462,6 +462,35 @@ the socket itself at that moment, and a message still waiting on it goes to the 
 visitor's own `end()` is the exception: what was in flight then, over either transport, fails as `offline`
 and begins nothing, and the answer to `end()` never closes a conversation that began in the meantime.
 
+### A line that has gone quiet
+
+A connection can die without either end being told: the phone changed networks, or slept past what the
+carrier keeps open. The socket goes on calling itself open, whatever is sent on it is lost, and nothing
+arrives. Since **1.1.1** the client notices. The server owes an answer, any frame at all, to the handshake
+within the connect timeout, and to a `ping` within 10 seconds. A socket that gives none is let go of:
+`disconnected`, and another is opened after the usual pause.
+
+- A `ping` goes out every 25 seconds, and beside every message sent over the socket. The server answers it
+  at once even where storing the message is slow, so a dead line is told from a busy server: that send
+  fails with `timeout` when its time is up, and the socket stays.
+- One question at a time: while an answer is owed no other `ping` goes out, and the first keeps its
+  deadline.
+- **What was in flight goes again on the next socket**, in order and under the same `clientKey`, and what is
+  sent before that one has signed in waits for it. Each fails only when its own time is up (`timeout`), or
+  when the next socket is refused or closes (`offline`).
+- **Not where the socket never signed in.** Some networks swallow every socket, and there messages go on
+  over HTTP.
+- **`resume()` does not trust a socket it finds open.** Timers do not run while an app sleeps. Where
+  nothing has been heard for longer than a ping and its answer take, the socket is replaced at once;
+  otherwise it is pinged. An app that calls `disconnect()` on its way to the background and `resume()` on
+  its way back is right as well.
+- **The reload a connection starts with is tried until it works**, because what was missed is nowhere else.
+  What killed the socket may have killed the HTTP connections kept beside it. iOS and Android let go of
+  those. A page cannot, so on the web that reload gets 5 seconds, then 10, then the usual limit.
+
+A conversation the client has announced as closed stays closed, and nobody's, when it is read back to learn
+whether it can be rated: what the server says of its status by then no longer reaches the screen.
+
 ### Unit tests (at least)
 
 `handover` read from the session, the call and the frame, and absent elsewhere. The request's body, both
@@ -473,3 +502,8 @@ whose successor began elsewhere. A late hand-over answer does not undo a newer f
 not forget a newer token, and one that comes after the token was forgotten says there is no session. A close
 or a take-over heard while the session is being read is not undone by it. `end()` with a message in flight over HTTP begins nothing.
 `end()` announces `closed` once, whichever of its answer and the frame is first.
+
+A line cut under an open socket: replaced after an unanswered ping, the message in flight and one sent in
+between both through on the next, `resume()` after a sleep and a moment later, a handshake nobody answers,
+messages over HTTP where no socket ever signs in, a reload that fails once, and nothing after
+`disconnect()`. A server that answers pings and not the send keeps its socket.

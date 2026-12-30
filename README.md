@@ -3,8 +3,8 @@
 The official CNCT SDK for Android and Kotlin: a ready-made chat screen a business can brand, and
 under it a headless client for live chat, bookings and tickets against a CNCT workspace.
 
-> **Status: 1.1.0.** Built from the same spec as the web and iOS SDKs
-> ([`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md)), which ship 1.1.0 together. Install the `v1.1.0`
+> **Status: 1.1.1.** Built from the same spec as the web and iOS SDKs
+> ([`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md)), which ship 1.1.1 together. Install the `v1.1.1`
 > tag, not `main`.
 
 Three artifacts, so an app takes only what it uses:
@@ -44,13 +44,13 @@ and in the app module, one of:
 ```kotlin
 dependencies {
     // The chat screen. Brings cnct-android and cnct with it.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct-ui:v1.1.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct-ui:v1.1.1")
 
     // Or headless: the client and the Keystore token store, and your own interface.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct-android:v1.1.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct-android:v1.1.1")
 
     // Or on a server, or anywhere else on the JVM: the core alone.
-    implementation("com.github.doo-inc.cnct-android-sdk:cnct:v1.1.0")
+    implementation("com.github.doo-inc.cnct-android-sdk:cnct:v1.1.1")
 }
 ```
 

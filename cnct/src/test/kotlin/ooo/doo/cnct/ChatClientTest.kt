@@ -456,13 +456,13 @@ class ChatClientTest {
     fun `a quiet connection is kept alive`() = runTest {
         val chat = clientWith()
         chat.start(displayName = "Layla")
-        socket.sent.clear()
+        goLive()
 
         advanceTimeBy(25.seconds)
         runCurrent()
 
-        assertEquals(listOf("ping"), socket.sent.map { frame(it)["type"]!!.jsonPrimitive.content })
-        assertEquals(CnctChatStatus.CONNECTING, chat.state.value.status)
+        assertEquals(1, socket.pings)
+        assertEquals(CnctChatStatus.LIVE, chat.state.value.status)
     }
 
     @Test
