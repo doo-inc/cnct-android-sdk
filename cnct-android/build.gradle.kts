@@ -14,6 +14,7 @@ android {
         // The SDK's own floor. Below 23 there is no AES key in the Android Keystore, and the token
         // store says what it does about that rather than pretending — see CnctKeystoreTokenStore.
         minSdk = 21
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -50,6 +51,14 @@ dependencies {
     testImplementation(libs.junit4)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
+
+    // On a device or an emulator: ./gradlew :cnct-android:connectedDebugAndroidTest
+    androidTestImplementation(libs.junit4)
+    androidTestImplementation(libs.androidx.test.core)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
+    androidTestImplementation(libs.coroutines.android)
+    androidTestImplementation(libs.okhttp.mockwebserver)
 }
 
 // The variant's component only exists once AGP has configured the project.

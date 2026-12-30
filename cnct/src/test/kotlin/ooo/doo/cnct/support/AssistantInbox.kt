@@ -57,13 +57,19 @@ class AssistantInbox {
 
     inner class Connection(val listener: CnctSocketListener) : CnctSocket {
         val sent = mutableListOf<JsonObject>()
+        var pings = 0
+        var closedByClient = false
+
+        /** Dead, with neither end told: nothing the client writes arrives, and nothing reaches it. */
+        var cut = false
         private var boundTo = 0
 
         override fun send(text: String): Boolean {
             val frame = Json.parseToJsonElement(text).jsonObject
-            sent += frame
-            if (!answersSockets) return true
+            if (frame.text("type") == "ping") pings++ else sent += frame
+            if (!answersSockets || cut) return true
             when (frame.text("type")) {
+                "ping" -> listener.onMessage("""{"type":"pong"}""")
                 "auth" -> {
                     // The platform will not sign a socket in to a conversation that has closed, and
                     // says so with the code it uses for a dead token.
@@ -94,7 +100,9 @@ class AssistantInbox {
             return true
         }
 
-        override fun close(code: Int, reason: String?) = Unit
+        override fun close(code: Int, reason: String?) {
+            closedByClient = true
+        }
     }
 
     fun client(scope: CoroutineScope, store: CnctTokenStore = CnctTokenStore.memory()): CnctChatClient {
@@ -109,7 +117,7 @@ class AssistantInbox {
         )
     }
 
-    fun push(frame: String) = connections.last().listener.onMessage(frame)
+    fun push(frame: String) = connections.last().run { if (!cut) listener.onMessage(frame) }
 
     /** Answer the next request to a path with this instead, once. */
     fun stub(path: String, status: Int, body: String) {

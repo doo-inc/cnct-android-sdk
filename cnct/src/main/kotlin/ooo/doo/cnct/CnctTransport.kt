@@ -38,6 +38,12 @@ public class CnctTransport(
     public val config: CnctConfig,
     private val client: OkHttpClient = sharedOkHttpClient,
 ) {
+    /**
+     * Leave the connections kept from earlier requests behind. One of this app's has died without a word,
+     * so the rest may have as well, and the next request on one of those would only time out.
+     */
+    internal fun connectAfresh(): Unit = client.connectionPool.evictAll()
+
     public suspend fun get(
         path: String,
         query: Map<String, Any?> = emptyMap(),

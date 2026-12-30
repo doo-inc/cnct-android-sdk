@@ -42,6 +42,7 @@ import kotlin.coroutines.ContinuationInterceptor
 import kotlin.math.min
 import kotlin.math.roundToLong
 import kotlin.random.Random
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -167,8 +168,27 @@ public class CnctChatClient(
     private var tokenLoaded = false
     private var connection: Connection? = null
     private val awaitingTimers = HashMap<String, Job>()
+
+    /** What those sent, in order, for a socket that has to be sent it again. */
+    private val awaitingFrames = LinkedHashMap<String, JsonObject>()
     private var reconnectJob: Job? = null
     private var keepAliveJob: Job? = null
+
+    /** Runs while the server owes this socket an answer: to the handshake, or to a ping. */
+    private var answerJob: Job? = null
+
+    /** From a socket that took sends going quiet to the next one signing in. What is sent waits for it. */
+    private var replacing = false
+
+    /** Letting go of the HTTP connections kept beside a socket that went quiet. */
+    private var lettingGo: Job? = null
+
+    /** When this socket last said anything, or was opened. */
+    private var heardAt = 0L
+
+    /** The wall clock, because the monotonic one stands still while a phone sleeps. Tests set their own. */
+    @Volatile internal var clock: () -> Long = System::currentTimeMillis
+
     private var typingClearJob: Job? = null
     private var lastTypingSentAt: TimeMark? = null
     private var reconnectAttempt = 0
@@ -559,7 +579,7 @@ public class CnctChatClient(
     }
 
     private suspend fun post(key: String, sending: Outgoing): CnctChatMessage {
-        if (socketSendSupported && connection != null) return sendOverSocket(key, sending)
+        if (replacing || (socketSendSupported && connection != null)) return sendOverSocket(key, sending)
         // The fallback, and a real path rather than a formality: it runs against a server that predates
         // socket sends, and whenever the socket happens to be between connections. Same endpoint, same
         // idempotency key.
@@ -903,6 +923,9 @@ public class CnctChatClient(
     // ── Internals ────────────────────────────────────────────────────────────────────────────────
 
     private suspend fun resumeHere(timezone: String?): Boolean {
+        // First, because the read may go over a connection that died with the socket, and wait on it.
+        doubtTheLine()
+        lettingGo?.join()
         if (!readBack(timezone)) return false
         if (!hasEnded) connectNow()
         return true
@@ -992,6 +1015,7 @@ public class CnctChatClient(
             socketFactory.open("${config.socketBaseUrl}/ws/chat", socketHeaders(), next)
         } catch (error: Exception) {
             log(CnctLogLevel.WARNING, "Could not open the chat socket", error)
+            failAllAwaiting(notSent())
             scheduleReconnect()
             return
         }
@@ -1014,6 +1038,9 @@ public class CnctChatClient(
             },
         )
         startKeepAlive()
+        heardAt = clock()
+        // Zero is OkHttp's word for no limit.
+        if (config.connectTimeout > Duration.ZERO) expectAnswer(config.connectTimeout)
     }
 
     private fun disconnectNow() {
@@ -1040,16 +1067,8 @@ public class CnctChatClient(
                     // **The reload that makes this client safe to render directly.** Pub/sub replays
                     // nothing, so anything said while the socket was down is missing and there is no
                     // way to know how much. Refetching is the only answer that cannot be subtly wrong.
-                    inside.launch {
-                        try {
-                            readBack(deviceTimeZone(), connected = true)
-                        } catch (error: CnctException) {
-                            log(CnctLogLevel.WARNING, "Could not reload the transcript after reconnecting", error)
-                        }
-                        // Said once the transcript is the server's, so a UI that scrolls to the end on
-                        // this scrolls to the real end. Not said if the reload found the token refused.
-                        if (connection != null) emit(CnctChatEvent.Connected)
-                    }
+                    inside.launch { reloadAfterConnecting() }
+                    sendWhatWaited()
                 }
                 "pong" -> Unit
                 "ack" -> {
@@ -1165,17 +1184,50 @@ public class CnctChatClient(
         }
     }
 
-    private suspend fun handleSocketClosed(code: Int?) {
-        stopKeepAlive()
-        connection = null
-        liveSocket = null
-        socketSendSupported = false
-        failAllAwaiting(CnctException("The connection dropped before that was sent.", code = CnctErrorCode.OFFLINE))
+    /**
+     * Tried until it works, for as long as this socket is the one in use. What killed the last socket may
+     * have killed the connections HTTP keeps as well, and the first request on one of those only times out.
+     */
+    private suspend fun reloadAfterConnecting() {
+        val line = connection ?: return
+        var attempt = 0
+        while (true) {
+            val read = try {
+                readBack(deviceTimeZone(), connected = true)
+                true
+            } catch (error: CnctException) {
+                log(CnctLogLevel.WARNING, "Could not reload the transcript after reconnecting", error)
+                false
+            }
+            if (connection !== line) return
+            // Said once the transcript is the server's, so a UI that scrolls to the end on this scrolls to
+            // the real end. Not said if the reload found the token refused.
+            if (attempt == 0) emit(CnctChatEvent.Connected)
+            if (read) return
+            delay(pause(attempt))
+            if (connection !== line) return
+            attempt += 1
+        }
+    }
 
+    private fun handleSocketClosed(code: Int?) {
+        forgetSocket()
+        failAllAwaiting(notSent())
         if (code == POLICY_VIOLATION) {
             inside.launch { afterRefusal() }
             return
         }
+        lineLost()
+    }
+
+    private fun forgetSocket() {
+        stopKeepAlive()
+        connection = null
+        liveSocket = null
+        socketSendSupported = false
+    }
+
+    private fun lineLost() {
         if (state.value.status != CnctChatStatus.ENDED) patch { it.copy(status = CnctChatStatus.OFFLINE) }
         emit(CnctChatEvent.Disconnected)
         scheduleReconnect()
@@ -1199,10 +1251,7 @@ public class CnctChatClient(
 
     private fun scheduleReconnect() {
         if (closedByUs || disposed || reconnectJob != null) return
-        // Exponential with a ceiling and jitter — a thousand phones recovering from the same blip
-        // should not all arrive in the same millisecond.
-        val base = min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS shl min(reconnectAttempt, 16))
-        val wait = (base * (0.7 + random.nextDouble() * 0.6)).roundToLong()
+        val wait = pause(reconnectAttempt)
         reconnectAttempt += 1
         reconnectJob = inside.launch {
             delay(wait)
@@ -1211,13 +1260,22 @@ public class CnctChatClient(
         }
     }
 
+    /**
+     * Before another attempt, in milliseconds: exponential with a ceiling and jitter. A thousand phones
+     * recovering from the same blip should not all arrive in the same millisecond.
+     */
+    private fun pause(attempt: Int): Long {
+        val base = min(MAX_BACKOFF_MS, FIRST_BACKOFF_MS shl min(attempt, 16))
+        return (base * (0.7 + random.nextDouble() * 0.6)).roundToLong()
+    }
+
     private fun startKeepAlive() {
         stopKeepAlive()
         // Quiet connections get closed by proxies long before they get closed by anybody's intent.
         keepAliveJob = inside.launch {
             while (true) {
                 delay(KEEP_ALIVE)
-                say(buildJsonObject { put("type", "ping") })
+                ping()
             }
         }
     }
@@ -1225,6 +1283,72 @@ public class CnctChatClient(
     private fun stopKeepAlive() {
         keepAliveJob?.cancel()
         keepAliveJob = null
+        answerJob?.cancel()
+        answerJob = null
+    }
+
+    /**
+     * **A connection can die without either end being told**: a phone changes networks, or sleeps past
+     * what the carrier keeps open. The socket goes on calling itself open, whatever is sent on it is
+     * lost, and nothing arrives. So the server owes an answer to the handshake and to every ping, and a
+     * socket that does not give one in time is let go of and replaced.
+     */
+    private fun expectAnswer(within: Duration) {
+        answerJob = inside.launch {
+            delay(within)
+            // No longer pending: what follows stops the timers, and this must not be one of them.
+            answerJob = null
+            lineWentQuiet()
+        }
+    }
+
+    private fun heardFromTheServer() {
+        heardAt = clock()
+        answerJob?.cancel()
+        answerJob = null
+    }
+
+    /** Asks for a sign of life, unless one is owed already: the earlier question keeps its deadline. */
+    private fun ping() {
+        if (connection == null || answerJob != null) return
+        say(buildJsonObject { put("type", "ping") })
+        expectAnswer(ANSWER_WITHIN)
+    }
+
+    /**
+     * What was being sent on it is sent again on the next one, under the same `clientKey`, rather than
+     * failed: a retry would go over HTTP, on a connection that may well have died with this one. Not where
+     * it never signed in. Some networks swallow every socket, and HTTP is what works there.
+     */
+    private fun lineWentQuiet() {
+        val quiet = connection ?: return
+        log(CnctLogLevel.WARNING, "The chat socket stopped answering; opening another", null)
+        val tookSends = socketSendSupported
+        forgetSocket()
+        if (tookSends) replacing = true else failAllAwaiting(notSent())
+        quiet.socket?.let { closeQuietly(it) }
+        // Closing a connection writes to it, which Android does not allow on the main thread.
+        lettingGo = inside.launch(Dispatchers.IO) { transport.connectAfresh() }
+        lineLost()
+    }
+
+    /** What a socket that went quiet never answered, and what was sent until this one signed in. */
+    private fun sendWhatWaited() {
+        replacing = false
+        awaitingFrames.keys.retainAll(awaiting.keys)
+        if (awaitingFrames.isEmpty()) return
+        awaitingFrames.values.forEach { say(it) }
+        ping()
+    }
+
+    private fun notSent() = CnctException("The connection dropped before that was sent.", code = CnctErrorCode.OFFLINE)
+
+    /**
+     * **Back from the background**, where no timer runs. A socket not heard from for longer than a ping
+     * and its answer take is replaced at once; one that spoke more recently is asked.
+     */
+    private fun doubtTheLine() {
+        if (clock() - heardAt > (KEEP_ALIVE + ANSWER_WITHIN).inWholeMilliseconds) lineWentQuiet() else ping()
     }
 
     /** [reason] is what a send still waiting on this socket fails with. */
@@ -1287,8 +1411,15 @@ public class CnctChatClient(
                 val rows = asObject(transport.get("/api/chat/public/conversations", headers = tokenHeader()))
                 val row = rows.objects("conversations").firstOrNull { it.string("id") == id } ?: return@launch
                 patch { current ->
-                    val conversation = current.conversation
-                    if (conversation?.id == id) current.copy(conversation = mergeConversation(conversation, JsonObject(row - "preview"))) else current
+                    val known = current.conversation?.takeIf { it.id == id } ?: return@patch current
+                    val fresh = mergeConversation(known, JsonObject(row - "preview"))
+                    // Closed stays closed: a read that races the close must not reopen it on screen.
+                    current.copy(
+                        conversation = fresh.copy(
+                            status = CnctConversationStatus.CLOSED,
+                            closedAt = fresh.closedAt ?: known.closedAt,
+                        ),
+                    )
                 }
             } catch (error: CnctException) {
                 // The rating card waits for the next load; the thread is already right.
@@ -1353,7 +1484,14 @@ public class CnctChatClient(
             )
         }
         // The socket's `send` frame takes the same body as the HTTP endpoint, plus the frame id.
-        say(JsonObject(mapOf("type" to JsonPrimitive("send"), "id" to JsonPrimitive(key)) + sending.toJson(key)))
+        val frame = JsonObject(mapOf("type" to JsonPrimitive("send"), "id" to JsonPrimitive(key)) + sending.toJson(key))
+        awaitingFrames.keys.retainAll(awaiting.keys)
+        awaitingFrames[key] = frame
+        if (!replacing) {
+            say(frame)
+            // Answered at once by a server that is only slow to store it, so a dead line is told from that.
+            ping()
+        }
         return waiting.await()
     }
 
@@ -1373,6 +1511,8 @@ public class CnctChatClient(
         if (!disposed) {
             awaitingTimers.values.forEach { it.cancel() }
             awaitingTimers.clear()
+            awaitingFrames.clear()
+            replacing = false
         }
     }
 
@@ -1554,7 +1694,12 @@ public class CnctChatClient(
         var socket: CnctSocket? = null
 
         override fun onMessage(text: String) {
-            inside.launch { if (connection === this@Connection) handleFrame(text) }
+            inside.launch {
+                if (connection === this@Connection) {
+                    heardFromTheServer()
+                    handleFrame(text)
+                }
+            }
         }
 
         override fun onClosed(code: Int?, error: Throwable?) {
@@ -1570,6 +1715,9 @@ public class CnctChatClient(
         const val FIRST_BACKOFF_MS = 500L
         const val MAX_BACKOFF_MS = 30_000L
         val KEEP_ALIVE = 25.seconds
+
+        /** How long the server has to answer a ping before the connection is taken for dead. */
+        val ANSWER_WITHIN = 10.seconds
         val TYPING_THROTTLE = 3.seconds
         val TYPING_CLEARS_AFTER = 4.seconds
 
