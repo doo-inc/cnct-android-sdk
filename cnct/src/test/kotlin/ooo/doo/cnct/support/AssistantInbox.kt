@@ -40,6 +40,9 @@ class AssistantInbox {
     /** False is the moment between connections, when everything goes over HTTP. */
     var answersSockets = true
 
+    /** False is a server that cannot read a session back, however often it is asked. */
+    var readsSessions = true
+
     /** Every socket refused, by a server whose sessions are otherwise fine. */
     var refusesSockets = false
 
@@ -229,7 +232,8 @@ class AssistantInbox {
                 if (closesAtOnce && number > 1) closed = true
                 ok(opened)
             }
-            "GET session" -> ok(JsonObject(session() - "token"))
+            "GET session" ->
+                if (readsSessions) ok(JsonObject(session() - "token")) else FakeHttp.Answer(503, """{"error":"No."}""")
             "GET conversations" -> ok(buildJsonObject { put("conversations", JsonArray(listOf(conversation()))) })
             "POST $KEY/identify" ->
                 FakeHttp.Answer(200, """{"token":"signed-in-token","visitor":{"displayName":"Layla","identified":true}}""")

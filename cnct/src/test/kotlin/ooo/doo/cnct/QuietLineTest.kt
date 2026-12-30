@@ -174,7 +174,8 @@ class QuietLineTest {
         val chat = started()
         lines[0].cut = true
         slept = 5.minutes.inWholeMilliseconds
-        inbox.stub("GET session", 503, """{"error":"No."}""")
+        // Every read, because the next line reads the session as well, and may be the first to.
+        inbox.readsSessions = false
 
         assertTrue(runCatching { chat.resume() }.exceptionOrNull() is CnctException)
         pass(1.seconds)
